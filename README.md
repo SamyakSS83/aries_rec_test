@@ -56,8 +56,7 @@ The dummy agent does a naive grid scan with an edge detector. On clean images th
 
 | Agent | AU-PRO | AU-ROC | budget used |
 |---|---|---|---|
-| dummy (clean) | 0.561 | 0.646 | 7/7 |
-| **dummy (current, noisy)** | **0.473** | **0.380** | 7/7 |
+| **dummy** | **0.473** | **0.380** | 7/7 |
 | random baseline | ~0.35 | ~0.50 | — |
 
 AU-ROC < 0.5 means the dummy performs *worse than random* at image-level classification. The noise breaks edge-based reasoning. A vision model is required to beat this.
