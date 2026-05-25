@@ -14,11 +14,14 @@ Difficulty constraints (non-negotiable):
     dimension. Crops that clip below min_crop_size raise ValueError.
   - Budget is checked BEFORE execution: a crop that would exceed it raises immediately.
   - Default budget: 7 steps. Default min crop: 64px.
+  - Crops are corrupted with Gaussian blur + additive Gaussian noise before delivery.
+    The agent cannot rely on raw pixel values — it must work with degraded signals.
+    noise_std=25, blur_radius=2.0 by default. Expected noise gradient (~40px) exceeds typical texture gradients, making pure edge detection unreliable.
 """
 
 import math
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -63,10 +66,14 @@ class CropEnv:
         image_path: str,
         max_steps: int = 7,
         min_crop_size: int = 64,
+        noise_std: float = 25.0,
+        blur_radius: float = 2.0,
     ):
         self._image = np.array(Image.open(image_path).convert("RGB"))
         self.max_steps = max_steps
         self.min_crop_size = min_crop_size
+        self.noise_std = noise_std
+        self.blur_radius = blur_radius
         self._step_count = 0
         self._history = []  # list of (x, y, w, h, cost) — delivered coords + cost
 
@@ -140,7 +147,7 @@ class CropEnv:
                 f"Move the crop origin away from the image edge."
             )
 
-        patch = self._image[y_c:y_c+h_c, x_c:x_c+w_c]
+        patch = self._corrupt(self._image[y_c:y_c+h_c, x_c:x_c+w_c], x_c, y_c)
         self._step_count += crop_cost
         self._history.append((x_c, y_c, w_c, h_c, crop_cost))
 
@@ -151,6 +158,19 @@ class CropEnv:
             image_shape=self.image_shape,
             step_cost=crop_cost,
         )
+
+    def _corrupt(self, patch: np.ndarray, x: int, y: int) -> np.ndarray:
+        """
+        Apply Gaussian blur then additive Gaussian noise. Returns uint8.
+        Noise is seeded from crop origin so corruption is deterministic —
+        same crop always returns same degraded patch, enabling fair eval.
+        """
+        pil = Image.fromarray(patch)
+        pil = pil.filter(ImageFilter.GaussianBlur(radius=self.blur_radius))
+        arr = np.array(pil, dtype=np.float32)
+        rng = np.random.RandomState(seed=(x * 104729 + y) & 0xFFFFFFFF)
+        arr += rng.normal(0.0, self.noise_std, arr.shape)
+        return np.clip(arr, 0, 255).astype(np.uint8)
 
     def _validate_requested(self, x: int, y: int, w: int, h: int):
         """Validate requested crop before clipping."""
