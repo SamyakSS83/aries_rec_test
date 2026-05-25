@@ -24,47 +24,59 @@ An LLM given this problem in one shot will hallucinate a plausible-sounding sear
 
 ```
 Given:
-  - image I of shape (H, W, 3), high resolution (typically 900x900 or larger)
+  - image I of shape (1024, 1024, 3)
   - query string q (e.g. "find the defective region")
-  - a crop oracle: crop(I, x, y, w, h) -> image patch
+  - a crop oracle: crop(I, x, y, w, h) -> noisy image patch
 
 Constraints:
   - full image I cannot be passed to any vision model directly
-  - each call to crop() counts as one step
-  - agent must emit a final bounding box (x, y, w, h) when it decides to stop
-  - hard step limit: 30 steps per image during evaluation
+  - each crop call costs ceil(w * h / 256²) budget units, minimum 1
+    (a 512×512 crop costs 4 units; a 1024×1024 crop costs 16 — impossible on budget)
+  - total budget: 7 units per image
+  - crops are delivered with Gaussian blur (r=2.0) + Gaussian noise (σ=25)
+    — raw pixel statistics are unreliable; pure edge detection fails
+  - agent must emit a final bounding box (x, y, w, h) and an anomaly map
+  - min crop size: 64px in each dimension
 
 Goal:
-  - localize the target region in as few steps as possible
+  - localise the defect region in as few budget units as possible
 ```
 
 ### Evaluation
 
-You are scored on two things:
+Two metrics, both matter:
 
-1. **Steps to localization** — how many crop calls did you make before emitting the final answer. Budget is 30. Hitting the limit is penalised.
-2. **IoU with ground truth** — how well does your final bounding box overlap the annotated defect region. A prediction counts as "found" at IoU >= 0.3. The headline metric is mean IoU across 30 held-out images.
+1. **IoU with ground truth** (`submission_eval.py`) — final predicted bbox vs annotated defect mask. Counted as "found" at IoU ≥ 0.3. Headline metric: mean IoU across 30 seeded held-out images.
 
-A greedy agent that crops every grid cell will eventually find the target but will exhaust the step budget. The interesting question is whether you can do better, and whether you can explain why.
+2. **Official MVTec AU-PRO + AU-ROC** (`mvtec_official_eval.py`) — pixel-level localisation quality via the area under the PRO curve (FPR ≤ 0.3), and image-level anomaly classification. Uses `agent.anomaly_map()` output — a float32 (H, W) score map, **masked to only the regions the agent actually observed**.
+
+### Why the dummy baseline is bad
+
+The dummy agent does a naive grid scan with an edge detector. On clean images this works marginally. With blur+noise at the levels set here, the expected noise gradient (~40px) exceeds typical hazelnut texture gradients (~10–20px). Edge scores become noise-dominated:
+
+| Agent | AU-PRO | AU-ROC | budget used |
+|---|---|---|---|
+| dummy (clean) | 0.561 | 0.646 | 7/7 |
+| **dummy (current, noisy)** | **0.473** | **0.380** | 7/7 |
+| random baseline | ~0.35 | ~0.50 | — |
+
+AU-ROC < 0.5 means the dummy performs *worse than random* at image-level classification. The noise breaks edge-based reasoning. A vision model is required to beat this.
 
 ---
 
 ## Dataset: MVTec AD — Hazelnut
 
-This repo uses the **hazelnut** category from the MVTec Anomaly Detection dataset. We pin to this category only.
+Uses the **hazelnut** category from MVTec Anomaly Detection. Pinned to this category only.
 
-- ~500 images, 1024x1024 resolution
-- 4 defect types in the test set: `crack`, `cut`, `hole`, `print`
+- 1024×1024 resolution
+- 4 defect types in test set: `crack`, `cut`, `hole`, `print`
 - pixel-precise ground truth masks for every defect
-- free to download, research use only
 
 **Download:**
 
 ```bash
 python -m data.download
 ```
-
-This will download `hazelnut.tar.xz` from the MVTec website (~180MB), extract it, and verify the directory structure. If the automated download fails (MVTec requires license acceptance on the website), the script will print manual download instructions.
 
 **Inspect:**
 
@@ -80,20 +92,22 @@ python -m data.inspect --defect crack --n 4
 ```
 crop_zoom_agent/
 ├── env/
-│   └── environment.py        # CropEnv class - the only interface to the image
+│   └── environment.py        # CropEnv — only interface to the image
 ├── agent/
-│   ├── base_agent.py         # BaseAgent with abstract step(), should_stop(), predict()
-│   └── dummy_agent.py        # naive grid scan baseline - you need to beat this
+│   ├── base_agent.py         # BaseAgent: step(), should_stop(), predict(), anomaly_map()
+│   └── dummy_agent.py        # naive grid scan baseline — beat this
 ├── data/
 │   ├── download.py           # download + verify hazelnut dataset
 │   ├── inspect.py            # print dataset summary and sample bboxes
-│   └── loader.py             # MVTecLoader with ground truth bbox extraction
-├── outputs/                  # visualisations and reports go here
+│   └── loader.py             # MVTecLoader with ground-truth bbox extraction
+├── mvtec_ad_evaluation/      # official MVTec evaluation scripts (unmodified)
+├── outputs/                  # visualisations, reports, anomaly maps go here
 ├── tests/
-│   └── test_env.py           # sanity checks for CropEnv (no dataset needed)
-├── run.py                    # run your agent on a single image + visualise
+│   └── test_env.py           # 11 sanity checks for CropEnv (no dataset needed)
+├── run.py                    # run agent on one image + visualise
 ├── evaluate.py               # quick batch eval during development
-├── submission_eval.py        # OFFICIAL evaluator - this is how we score you
+├── submission_eval.py        # OFFICIAL evaluator — IoU score, do not modify
+├── mvtec_official_eval.py    # OFFICIAL evaluator — AU-PRO/AU-ROC, do not modify
 ├── TODO.md                   # your work starts here
 ├── requirements.txt
 └── README.md
@@ -117,20 +131,59 @@ python run.py --defect crack --index 0
 
 ---
 
+## Agent Interface
+
+Subclass `BaseAgent` and implement four methods:
+
+```python
+class BaseAgent(ABC):
+    def step(self, obs: Observation) -> Tuple[int, int, int, int]:
+        """Return (x, y, w, h) of next crop to request."""
+
+    def should_stop(self, obs: Observation) -> bool:
+        """Return True to stop and emit prediction."""
+
+    def predict(self) -> Tuple[int, int, int, int]:
+        """Return final predicted bounding box (x, y, w, h)."""
+
+    def anomaly_map(self) -> np.ndarray:
+        """Return float32 (H, W) score map. Only observed pixels are used."""
+```
+
+`Observation` fields:
+- `crop` — `np.ndarray` uint8 (H, W, 3), or `None` on reset
+- `crop_coords` — `(x, y, w, h)` of delivered crop in image space
+- `step_count` — total budget consumed so far
+- `step_cost` — budget cost of this specific crop
+- `image_shape` — `(H, W)` of the full image
+
+`BaseAgent` also exposes `self.steps_remaining` (computed from `max_steps - last step_count`).
+
+### Cost model
+
+```
+cost = max(1, ceil(w * h / 256²))
+```
+
+Computed on **requested** dimensions before clipping. A crop near the image edge that clips to a smaller patch still costs the full requested price.
+
+---
+
 ## Submitting
 
 1. Implement your agent in `agent/your_agent.py` by subclassing `BaseAgent`.
-2. Register it in `submission_eval.py` (there is a clearly marked comment where to add it).
-3. Run the official evaluator:
+2. Register it in **both** `submission_eval.py` and `mvtec_official_eval.py` (clearly marked comments in each).
+3. Run both official evaluators:
 
 ```bash
 python submission_eval.py --agent your_agent
+python mvtec_official_eval.py --agent your_agent
 ```
 
-4. Include `outputs/submission_report.json` in your submission zip.
+4. Include `outputs/submission_report.json` and `outputs/mvtec_metrics/your_agent_official_metrics.json` in your submission zip.
 5. Include a `WRITEUP.md` answering the questions in `TODO.md`.
 
-**Submit:** a zip of the entire repo including `outputs/submission_report.json` and `WRITEUP.md`.
+**Submit:** zip of the entire repo including both report files and `WRITEUP.md`.
 
 ---
 
@@ -140,9 +193,12 @@ python submission_eval.py --agent your_agent
 # run on one image, saves visualisation to outputs/
 python run.py --defect crack --index 0 --agent your_agent
 
-# quick eval on N images during development (not the official eval)
+# quick eval on N images (fast, not official)
 python evaluate.py --agent your_agent --n 10
 
-# official eval (run this before submitting)
+# official IoU evaluator
 python submission_eval.py --agent your_agent
+
+# official AU-PRO/AU-ROC evaluator
+python mvtec_official_eval.py --agent your_agent
 ```
